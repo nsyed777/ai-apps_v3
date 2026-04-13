@@ -54,6 +54,14 @@ CUSTOM_CSS = """
     font-size: 0.9rem;
     color: #475569;
 }
+
+.status-badge {
+    display: inline-block;
+    padding: 0.25rem 0.75rem;
+    border-radius: 9999px;
+    font-size: 0.75rem;
+    font-weight: 600;
+}
 """
 
 
@@ -61,11 +69,43 @@ CUSTOM_CSS = """
 # ║ 2.  Chat handler — bridges the UI to the agent                  ║
 # ╚══════════════════════════════════════════════════════════════════╝
 
-# TODO: Implement chat_handler(message, history) that:
-#       1. Adds the user message to history
-#       2. Calls run_agent(message) to get a response
-#       3. Adds the assistant response to history
-#       4. Returns updated history and empty string to clear input
+def chat_handler(message: str, history: list) -> tuple:
+    """
+    Process a user message through the agent and update chat history.
+
+    Parameters
+    ----------
+    message : str
+        The user's input text
+    history : list
+        Gradio Chatbot history (list of {"role": ..., "content": ...} dicts)
+
+    Returns
+    -------
+    tuple of (history, "")
+        Updated history and empty string to clear the input box
+    """
+    if not message.strip():
+        return history, ""
+
+    # Add user message to history
+    history = history + [{"role": "user", "content": message}]
+
+    if not AGENT_AVAILABLE:
+        history = history + [{"role": "assistant",
+                              "content": "[Demo Mode] Agent not available. "
+                                         "Please ensure rag_agent.py is complete."}]
+        return history, ""
+
+    # Run the agent and get the response
+    try:
+        result = run_agent(message)
+        history = history + [{"role": "assistant", "content": result}]
+    except Exception as e:
+        history = history + [{"role": "assistant",
+                              "content": f"Error processing query: {e}"}]
+
+    return history, ""
 
 
 # ╔══════════════════════════════════════════════════════════════════╗
@@ -96,9 +136,25 @@ with gr.Blocks(
     with gr.Row():
         # ── Chat column ────────────────────────────────────────────
         with gr.Column(scale=3):
-            # TODO: Add Chatbot component, Textbox input, Send/Clear buttons,
-            #       and example query buttons
-            pass  # Remove after merging
+            chatbot = gr.Chatbot(
+                height=450,
+            )
+
+            msg = gr.Textbox(
+                placeholder="e.g. 'Tell me about HQ' or 'Southern office info'",
+                show_label=False,
+                container=False,
+            )
+
+            with gr.Row():
+                send_btn = gr.Button("Send", variant="primary", scale=3)
+                clear_btn = gr.Button("Clear Chat", scale=1)
+
+            gr.Markdown("**Try these queries:**")
+            with gr.Row():
+                ex1 = gr.Button("Tell me about HQ", size="sm", variant="secondary")
+                ex2 = gr.Button("Southern office", size="sm", variant="secondary")
+                ex3 = gr.Button("West Coast details", size="sm", variant="secondary")
 
         # ── Sidebar column ─────────────────────────────────────────
         with gr.Column(scale=1):
@@ -123,14 +179,31 @@ with gr.Blocks(
     # ║ 4.  Event handlers — wire UI actions to Python functions     ║
     # ╚══════════════════════════════════════════════════════════════╝
 
-    # TODO: Wire send button, Enter key, clear button, and example
-    #       buttons to their handler functions
+    # Send button and Enter key both trigger chat_handler
+    send_btn.click(
+        chat_handler,
+        inputs=[msg, chatbot],
+        outputs=[chatbot, msg],
+    )
+    msg.submit(
+        chat_handler,
+        inputs=[msg, chatbot],
+        outputs=[chatbot, msg],
+    )
+
+    # Clear button resets the chat
+    clear_btn.click(lambda: ([], ""), outputs=[chatbot, msg])
+
+    # Example buttons populate the input box
+    ex1.click(lambda: "Tell me about HQ", outputs=[msg])
+    ex2.click(lambda: "Tell me about the Southern office", outputs=[msg])
+    ex3.click(lambda: "Tell me about the West Coast office", outputs=[msg])
 
     # ── Footer ─────────────────────────────────────────────────────
     gr.HTML("""
     <div style="text-align: center; padding: 1rem; margin-top: 1rem;
                 border-top: 1px solid #e2e8f0; color: #94a3b8; font-size: 0.8rem;">
-        AI Office Assistant
+        AI Office Assistant: Agents, RAG and Local Models
         · <a href="https://getskillsnow.com" target="_blank"
               style="color: #64748b; text-decoration: none;">
             &copy; 2026 Tech Skills Transformations
@@ -157,3 +230,4 @@ if __name__ == "__main__":
         css=CUSTOM_CSS,
         theme=gr.themes.Soft(),
     )
+

@@ -1,38 +1,40 @@
 #!/usr/bin/env python3
 """
-Lab 2: FastMCP Weather Server
+Lab 5: MCP Server with RAG Search
 ────────────────────────────────────────────────────────────────────────
-A robust FastMCP server that provides weather and geocoding services via HTTP.
+Evolves the Lab 3 MCP server to include RAG-based office search.
 
 Tools Provided
 --------------
 1. get_weather(lat, lon) → dict with temperature °C, WMO code, conditions
 2. convert_c_to_f(c) → float (temperature in °F)
 3. geocode_location(name) → dict with latitude, longitude, location name
+4. search_offices(query) → text chunks from office vector DB (NEW in Lab 5)
 
-Key Features
-------------
-* **Robust Retry Logic**: All API calls retry up to 3 times with exponential
-  backoff (1.5s, 2.25s) on transient errors (429, 5xx)
-* **Fresh Connections**: Each retry creates a new session to avoid connection
-  pool issues that can cause persistent failures
-* **Graceful Error Handling**: Returns error dict instead of raising exceptions,
-  allowing clients to continue processing
-* **HTTP Transport**: Runs on localhost:8000/mcp/ using FastAPI + Uvicorn
-
-Architecture
-------------
-This server centralizes all external API calls to Open-Meteo, providing a
-clean separation between agents (orchestration) and API access (this server).
+Key Changes from Lab 3
+----------------------
+- Adds ChromaDB imports and initialization for the office vector database
+- Adds search_offices() as a new @mcp.tool — semantic search over the
+  office PDF data becomes a proper MCP tool alongside weather/geocoding
+- Includes on-the-fly indexing: if the ChromaDB collection is empty, the
+  server reads data/offices.pdf and builds the index automatically
+- All tools are now in one place — the MCP server is the single source
+  of truth for everything the agent can do
 """
 
 from __future__ import annotations
 
 # ── stdlib ──────────────────────────────────────────────────────────
+import re
 import time
-from typing import Final
+from pathlib import Path
+from typing import Final, List
 
 # ── 3rd-party ───────────────────────────────────────────────────────
+import chromadb
+from chromadb.config import Settings, DEFAULT_TENANT, DEFAULT_DATABASE
+from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
+import pdfplumber
 import requests
 from fastmcp import FastMCP
 
@@ -67,14 +69,98 @@ BACKOFF_FACTOR = 1.5     # Exponential backoff: 1.5s, 2.25s, 3.375s
 TRANSIENT_CODES = {429, 500, 502, 503, 504}  # HTTP codes worth retrying
 
 # ╔══════════════════════════════════════════════════════════════════╗
-# ║ 3.  MCP Server initialization and tool definitions               ║
+# ║ 3.  ChromaDB setup for office RAG search (NEW in Lab 5)          ║
+# ╚══════════════════════════════════════════════════════════════════╝
+CHROMA_PATH     = Path(__file__).parent / "chroma_db"
+PDF_DIR         = Path(__file__).parent / "data"
+COLLECTION_NAME = "codebase"
+TOP_K           = 3
+
+embed_fn = DefaultEmbeddingFunction()
+
+# ── Regex for splitting PDF text into lines ──────────────────────────
+LINE_RE = re.compile(r"[^\S\r\n]*\r?\n[^\S\r\n]*")
+
+def _extract_lines(path: Path) -> List[str]:
+    """Extract every non-blank line from a PDF file."""
+    lines: List[str] = []
+    with pdfplumber.open(path) as pdf:
+        for page in pdf.pages:
+            text = page.extract_text() or ""
+            for raw_line in LINE_RE.split(text):
+                line = raw_line.strip()
+                if line:
+                    lines.append(line)
+    return lines
+
+def _build_index(coll: chromadb.Collection) -> None:
+    """Index all PDFs in data/ into the ChromaDB collection."""
+    pdf_files = sorted(PDF_DIR.glob("*.pdf"))
+    for pdf_path in pdf_files:
+        print(f"  Indexing {pdf_path.name}...")
+        for idx, line in enumerate(_extract_lines(pdf_path)):
+            coll.add(
+                ids=[f"{pdf_path.name}-{idx}"],
+                documents=[line],
+                metadatas=[{"path": str(pdf_path), "chunk_index": idx}],
+            )
+    print(f"  Indexed {coll.count()} chunks.")
+
+def open_collection() -> chromadb.Collection:
+    """Open the ChromaDB collection, building the index if empty."""
+    client = chromadb.PersistentClient(
+        path=str(CHROMA_PATH),
+        settings=Settings(),
+        tenant=DEFAULT_TENANT,
+        database=DEFAULT_DATABASE,
+    )
+    coll = client.get_or_create_collection(COLLECTION_NAME)
+    if coll.count() == 0:
+        print("ChromaDB empty — building index from PDFs...")
+        _build_index(coll)
+    return coll
+
+coll = open_collection()
+
+# ╔══════════════════════════════════════════════════════════════════╗
+# ║ 4.  MCP Server initialization and tool definitions               ║
 # ╚══════════════════════════════════════════════════════════════════╝
 mcp = FastMCP("WeatherServer")
+
+# ─── Office Search Tool (NEW in Lab 5) ────────────────────────────────
+
+@mcp.tool
+def search_offices(query: str) -> str:
+    """
+    Search the office vector database for relevant information.
+    This is the 'Retrieval' part of RAG — semantic search over
+    the office PDF data.
+
+    Parameters
+    ----------
+    query : str
+        Natural language search query (e.g., "HQ", "Southern office")
+
+    Returns
+    -------
+    str
+        Top matching text chunks, separated by '---'
+    """
+    query_vec = embed_fn([query])[0]
+    res = coll.query(
+        query_embeddings=[query_vec],
+        n_results=TOP_K,
+        include=["documents"],
+    )
+    docs = res["documents"][0] if res["documents"] else []
+    if not docs:
+        return "No matching office information found."
+    return "\n---\n".join(docs)
 
 # ─── Weather Tool ────────────────────────────────────────────────────
 
 @mcp.tool
-
+def get_weather(lat: float, lon: float) -> dict:
     """
     Fetch **current weather** from Open-Meteo and return a concise dict.
 
@@ -92,8 +178,18 @@ mcp = FastMCP("WeatherServer")
 
     Returns
     -------
-   
-
+    dict
+        {
+            "temperature": <float °C>,
+            "code":        <int WMO weathercode>,
+            "conditions":  <friendly description>,
+            "error":       <error message if request failed>
+        }
+    """
+    url = (
+        "https://api.open-meteo.com/v1/forecast"
+        f"?latitude={lat}&longitude={lon}&current_weather=true"
+    )
 
     last_error = None
 
@@ -114,7 +210,14 @@ mcp = FastMCP("WeatherServer")
 
             resp.raise_for_status()
 
-
+            # Extract and return weather data
+            cw = resp.json()["current_weather"]
+            code = cw["weathercode"]
+            return {
+                "temperature": cw["temperature"],
+                "code":        code,
+                "conditions":  WEATHER_CODES.get(code, "Unknown"),
+            }
 
         except requests.HTTPError as e:
             # HTTP errors (4xx, 5xx not already caught)
@@ -145,7 +248,9 @@ mcp = FastMCP("WeatherServer")
 # ─── Temperature Conversion Tool ─────────────────────────────────────
 
 @mcp.tool
-
+def convert_c_to_f(c: float) -> float:
+    """Simple Celsius → Fahrenheit conversion."""
+    return c * 9 / 5 + 32
 
 
 # ─── Geocoding Tool ──────────────────────────────────────────────────
@@ -169,7 +274,16 @@ def geocode_location(name: str) -> dict:
 
     Returns
     -------
-
+    dict
+        {
+            "latitude": <float>,
+            "longitude": <float>,
+            "name": <matched location name>,
+            "error": <error message if request failed>
+        }
+    """
+    url = "https://geocoding-api.open-meteo.com/v1/search"
+    last_error = None
 
     # Retry loop with fresh connections
     for attempt in range(MAX_RETRIES):
@@ -229,9 +343,14 @@ def geocode_location(name: str) -> dict:
     }
 
 # ╔══════════════════════════════════════════════════════════════════╗
-# ║ 4.  Server startup                                                ║
+# ║ 5.  Server startup                                                ║
 # ╚══════════════════════════════════════════════════════════════════╝
 if __name__ == "__main__":
     # Start HTTP server using FastAPI + Uvicorn
     # Clients connect to: http://127.0.0.1:8000/mcp/
-
+    mcp.run(
+        transport="http",
+        host="127.0.0.1",
+        port=8000,
+        path="/mcp/",
+    )
